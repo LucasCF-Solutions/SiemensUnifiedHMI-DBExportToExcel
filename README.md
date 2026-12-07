@@ -1,14 +1,14 @@
-Before the Unified of Wincc and HMI all data from alarms and logging were store in .csv file, it was easy to open them in excel.
-Now with Unified it uses SQLite and it's harder to get this data.
-
-This programs exports most field in the alarm database and TagLogging.
-
----------------HOW TO USE IT?-------------------------
-If you just want to export this to excel download the arquives in "dist" folder.
-
------Exporting Alarms list ----
-1-Find the folder "ALGDB" from the SD Card or WinCC;
-2-Copy the folder from SD card or WinCC to your prefereble folder in your PC;
+#Before the Unified of Wincc and HMI all data from alarms and logging were store in .csv file, it was easy to open them in excel.
+#Now with Unified it uses SQLite and it's harder to get this data.
+#
+#This programs exports most field in the alarm database and TagLogging.
+#
+#---------------HOW TO USE IT?-------------------------
+#If you just want to export this to excel download the arquives in "dist" folder.
+#
+#-----Exporting Alarms list ----
+#1-Find the folder "ALGDB" from the SD Card or WinCC;
+#2-Copy the folder from SD card or WinCC to your prefereble folder in your PC;
 3-Executes the ExportAlarms.exe;
 4-Select the main database(usually is HMI_RT_1-AlarmLoggingDatabase.db3);
 5-Select the columns/fields that you want;
