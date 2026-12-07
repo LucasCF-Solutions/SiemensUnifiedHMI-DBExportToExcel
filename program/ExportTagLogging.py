@@ -5,6 +5,7 @@ import sys
 import threading
 from collections import deque
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 from openpyxl import Workbook
@@ -48,6 +49,17 @@ def excel_value(sheet, value):
     if isinstance(value, str):
         cell.data_type = "s"
     return cell
+
+
+def datetime_to_filetime_ticks(value):
+    if value.tzinfo is not None:
+        raise ValueError("Date/time filters must not include a timezone.")
+
+    elapsed = value - datetime(1601, 1, 1)
+    return (
+        (elapsed.days * 86_400 + elapsed.seconds) * FILETIME_TICKS_PER_SECOND
+        + elapsed.microseconds * 10
+    )
 
 
 def referenced_databases(database_path):
@@ -265,6 +277,8 @@ def export_logged_process_values(
     sheets_by_id,
     sections,
     selected_tag_ids=None,
+    start_timestamp=None,
+    end_timestamp_exclusive=None,
 ):
     data_row_count = 0
     unmatched_count = 0
@@ -342,7 +356,8 @@ def export_logged_process_values(
                     select_columns.append(quoted_column)
             timestamp_order = quote_identifier(timestamp_column)
             foreign_key_order = quote_identifier(headers[foreign_key_index])
-            where_clause = ""
+            where_clauses = []
+            query_parameters = []
             if selected_tag_ids is not None:
                 connection.execute(
                     "CREATE TEMP TABLE selected_tag_ids (id PRIMARY KEY)"
@@ -351,16 +366,23 @@ def export_logged_process_values(
                     "INSERT INTO selected_tag_ids (id) VALUES (?)",
                     ((tag_id,) for tag_id in selected_tag_ids),
                 )
-                where_clause = (
-                    " WHERE EXISTS ("
+                where_clauses.append(
+                    "EXISTS ("
                     "SELECT 1 FROM selected_tag_ids "
                     f"WHERE selected_tag_ids.id = {foreign_key_order})"
                 )
-            cursor = connection.execute(
+            if start_timestamp is not None:
+                where_clauses.append(f"{timestamp_order} >= ?")
+                query_parameters.append(start_timestamp)
+            if end_timestamp_exclusive is not None:
+                where_clauses.append(f"{timestamp_order} < ?")
+                query_parameters.append(end_timestamp_exclusive)
+            where_clause = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
+            query = (
                 f"SELECT {', '.join(select_columns)} FROM {quoted_table_name}"
-                f"{where_clause} "
-                f"ORDER BY {timestamp_order}, {foreign_key_order}"
+                f"{where_clause} ORDER BY {timestamp_order}, {foreign_key_order}"
             )
+            cursor = connection.execute(query, query_parameters)
 
             while True:
                 rows = cursor.fetchmany(FETCH_SIZE)
@@ -407,7 +429,36 @@ def export_logged_process_values(
     return exported_database_count, data_row_count, unmatched_count
 
 
-def export_database(database_path, output_path, selected_tag_ids=None):
+def export_database(
+    database_path,
+    output_path,
+    selected_tag_ids=None,
+    start_datetime=None,
+    end_datetime=None,
+):
+    if (
+        start_datetime is not None
+        and end_datetime is not None
+        and start_datetime > end_datetime
+    ):
+        raise ValueError("The start date/time must be before or equal to the end date/time.")
+
+    start_timestamp = (
+        datetime_to_filetime_ticks(start_datetime)
+        if start_datetime is not None
+        else None
+    )
+    end_timestamp_exclusive = (
+        datetime_to_filetime_ticks(end_datetime)
+        + (
+            FILETIME_TICKS_PER_SECOND
+            if end_datetime.microsecond == 0
+            else 10
+        )
+        if end_datetime is not None
+        else None
+    )
+
     root_database = database_path.resolve()
     databases = discover_databases(root_database)
     if output_path.resolve() in databases:
@@ -435,6 +486,8 @@ def export_database(database_path, output_path, selected_tag_ids=None):
             sheets_by_id,
             sections,
             selected_tag_ids,
+            start_timestamp,
+            end_timestamp_exclusive,
         )
         if exported_databases:
             folder_count += 1
@@ -500,7 +553,7 @@ def run_gui():
 
     window = tk.Tk()
     window.title("Tag Logging Export")
-    window.minsize(620, 480)
+    window.minsize(620, 560)
 
     database_path = None
     tag_options = []
@@ -551,8 +604,38 @@ def run_gui():
     variable_list.pack(side="left", fill="both", expand=True)
     scrollbar.pack(side="right", fill="y")
 
+    date_range_frame = tk.LabelFrame(
+        main_frame,
+        text="Optional pk_TimeStamp range (UTC)",
+        padx=10,
+        pady=8,
+    )
+    date_range_frame.pack(fill="x", pady=(10, 0))
+    tk.Label(
+        date_range_frame,
+        text="Format: YYYY-MM-DD HH:MM:SS. Leave either field blank for no limit.",
+    ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
+    tk.Label(date_range_frame, text="Start:").grid(row=1, column=0, sticky="w")
+    start_entry = tk.Entry(date_range_frame, width=22)
+    start_entry.grid(row=1, column=1, sticky="w", padx=(4, 16))
+    tk.Label(date_range_frame, text="End:").grid(row=1, column=2, sticky="w")
+    end_entry = tk.Entry(date_range_frame, width=22)
+    end_entry.grid(row=1, column=3, sticky="w", padx=(4, 0))
+
     status_label = tk.Label(main_frame, text="Choose a main database to begin.", anchor="w")
     status_label.pack(fill="x", pady=(10, 0))
+
+    def parse_datetime_entry(entry, label):
+        value = entry.get().strip()
+        if not value:
+            return None
+        try:
+            return datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+        except ValueError as error:
+            raise ValueError(
+                f"{label} must use YYYY-MM-DD HH:MM:SS (for example, "
+                "2026-03-15 14:30:00)."
+            ) from error
 
     def select_main_database():
         nonlocal database_path, tag_options
@@ -614,6 +697,8 @@ def run_gui():
         clear_button.configure(state="normal")
         export_button.configure(state="normal", text="Export")
         variable_list.configure(state="normal")
+        start_entry.configure(state="normal")
+        end_entry.configure(state="normal")
 
         if error is not None:
             status_label.configure(text="Export failed.")
@@ -657,6 +742,24 @@ def run_gui():
             tag_options[index][0]
             for index in selected_indices
         }
+        try:
+            start_datetime = parse_datetime_entry(start_entry, "Start date/time")
+            end_datetime = parse_datetime_entry(end_entry, "End date/time")
+        except ValueError as error:
+            messagebox.showerror("Invalid date/time", str(error), parent=window)
+            return
+        if (
+            start_datetime is not None
+            and end_datetime is not None
+            and start_datetime > end_datetime
+        ):
+            messagebox.showerror(
+                "Invalid date/time range",
+                "The start date/time must be before or equal to the end date/time.",
+                parent=window,
+            )
+            return
+
         output_path = filedialog.asksaveasfilename(
             parent=window,
             title="Save exported tag logging data",
@@ -674,6 +777,8 @@ def run_gui():
         clear_button.configure(state="disabled")
         export_button.configure(state="disabled", text="Exporting...")
         variable_list.configure(state="disabled")
+        start_entry.configure(state="disabled")
+        end_entry.configure(state="disabled")
         status_label.configure(text="Exporting selected variables. Please wait...")
 
         def export_in_background():
@@ -682,6 +787,8 @@ def run_gui():
                     database_path,
                     Path(output_path),
                     selected_tag_ids,
+                    start_datetime,
+                    end_datetime,
                 )
             except (OSError, sqlite3.Error, RuntimeError, ValueError) as error:
                 window.after(0, finish_export, None, error, output_path)
