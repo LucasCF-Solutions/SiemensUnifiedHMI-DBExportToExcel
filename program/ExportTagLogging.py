@@ -2,6 +2,7 @@ import argparse
 import re
 import sqlite3
 import sys
+import threading
 from collections import deque
 from contextlib import closing
 from pathlib import Path
@@ -263,6 +264,7 @@ def export_logged_process_values(
     tag_names,
     sheets_by_id,
     sections,
+    selected_tag_ids=None,
 ):
     data_row_count = 0
     unmatched_count = 0
@@ -340,8 +342,23 @@ def export_logged_process_values(
                     select_columns.append(quoted_column)
             timestamp_order = quote_identifier(timestamp_column)
             foreign_key_order = quote_identifier(headers[foreign_key_index])
+            where_clause = ""
+            if selected_tag_ids is not None:
+                connection.execute(
+                    "CREATE TEMP TABLE selected_tag_ids (id PRIMARY KEY)"
+                )
+                connection.executemany(
+                    "INSERT INTO selected_tag_ids (id) VALUES (?)",
+                    ((tag_id,) for tag_id in selected_tag_ids),
+                )
+                where_clause = (
+                    " WHERE EXISTS ("
+                    "SELECT 1 FROM selected_tag_ids "
+                    f"WHERE selected_tag_ids.id = {foreign_key_order})"
+                )
             cursor = connection.execute(
-                f"SELECT {', '.join(select_columns)} FROM {quoted_table_name} "
+                f"SELECT {', '.join(select_columns)} FROM {quoted_table_name}"
+                f"{where_clause} "
                 f"ORDER BY {timestamp_order}, {foreign_key_order}"
             )
 
@@ -390,7 +407,7 @@ def export_logged_process_values(
     return exported_database_count, data_row_count, unmatched_count
 
 
-def export_database(database_path, output_path):
+def export_database(database_path, output_path, selected_tag_ids=None):
     root_database = database_path.resolve()
     databases = discover_databases(root_database)
     if output_path.resolve() in databases:
@@ -417,6 +434,7 @@ def export_database(database_path, output_path):
             tag_names,
             sheets_by_id,
             sections,
+            selected_tag_ids,
         )
         if exported_databases:
             folder_count += 1
@@ -471,19 +489,259 @@ def choose_database():
     return Path(selected_path) if selected_path else None
 
 
+def run_gui():
+    try:
+        import tkinter as tk
+        from tkinter import filedialog, messagebox
+    except ImportError as error:
+        raise RuntimeError(
+            "The graphical interface requires Tkinter. Run the program with a database path instead."
+        ) from error
+
+    window = tk.Tk()
+    window.title("Tag Logging Export")
+    window.minsize(620, 480)
+
+    database_path = None
+    tag_options = []
+    exporting = False
+
+    main_frame = tk.Frame(window, padx=16, pady=16)
+    main_frame.pack(fill="both", expand=True)
+
+    tk.Label(
+        main_frame,
+        text="Export tag logging data",
+        font=("Segoe UI", 15, "bold"),
+    ).pack(anchor="w")
+    tk.Label(
+        main_frame,
+        text="Select a main database, choose the variables to export, then click Export.",
+    ).pack(anchor="w", pady=(4, 12))
+
+    database_label = tk.Label(
+        main_frame,
+        text="No main database selected",
+        anchor="w",
+        justify="left",
+        wraplength=570,
+    )
+    database_label.pack(fill="x", pady=(0, 8))
+
+    controls = tk.Frame(main_frame)
+    controls.pack(fill="x", pady=(0, 12))
+
+    variable_frame = tk.Frame(main_frame)
+    variable_frame.pack(fill="both", expand=True)
+    tk.Label(
+        variable_frame,
+        text="Variables from LoggingTag (select one or more):",
+    ).pack(anchor="w", pady=(0, 5))
+
+    list_frame = tk.Frame(variable_frame)
+    list_frame.pack(fill="both", expand=True)
+    variable_list = tk.Listbox(
+        list_frame,
+        selectmode=tk.EXTENDED,
+        exportselection=False,
+        height=16,
+    )
+    scrollbar = tk.Scrollbar(list_frame, orient="vertical", command=variable_list.yview)
+    variable_list.configure(yscrollcommand=scrollbar.set)
+    variable_list.pack(side="left", fill="both", expand=True)
+    scrollbar.pack(side="right", fill="y")
+
+    status_label = tk.Label(main_frame, text="Choose a main database to begin.", anchor="w")
+    status_label.pack(fill="x", pady=(10, 0))
+
+    def select_main_database():
+        nonlocal database_path, tag_options
+        selected_path = filedialog.askopenfilename(
+            parent=window,
+            title="Select the main tag logging database",
+            filetypes=[
+                ("SQLite databases", "*.db *.db3 *.sqlite *.sqlite3"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not selected_path:
+            return
+
+        selected_database = Path(selected_path)
+        try:
+            tag_names = load_logging_tag_names(selected_database)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            messagebox.showerror("Could not load variables", str(error), parent=window)
+            return
+
+        if not tag_names:
+            messagebox.showerror(
+                "No variables found",
+                "The selected database's LoggingTag table contains no variables.",
+                parent=window,
+            )
+            return
+
+        database_path = selected_database
+        tag_options = sorted(
+            tag_names.items(),
+            key=lambda item: (
+                str(item[1] or "").casefold(),
+                str(item[0]).casefold(),
+            ),
+        )
+        variable_list.delete(0, tk.END)
+        for variable_id, variable_name in tag_options:
+            display_name = str(variable_name) if variable_name not in (None, "") else "(unnamed)"
+            variable_list.insert(tk.END, f"{display_name}  (ID: {variable_id})")
+
+        database_label.configure(text=str(database_path))
+        status_label.configure(
+            text=f"{len(tag_options)} variable(s) loaded. Select the ones to export."
+        )
+
+    def select_all():
+        variable_list.select_set(0, tk.END)
+
+    def clear_selection():
+        variable_list.selection_clear(0, tk.END)
+
+    def finish_export(result, error, output_path):
+        nonlocal exporting
+        exporting = False
+        choose_button.configure(state="normal")
+        select_all_button.configure(state="normal")
+        clear_button.configure(state="normal")
+        export_button.configure(state="normal", text="Export")
+        variable_list.configure(state="normal")
+
+        if error is not None:
+            status_label.configure(text="Export failed.")
+            messagebox.showerror("Export failed", str(error), parent=window)
+            return
+
+        folder_count, database_count, row_count, unmatched_count, sheet_count = result
+        status_label.configure(text=f"Export complete: {row_count:,} row(s).")
+        message = (
+            f"Exported {row_count:,} row(s) from {database_count} database(s) "
+            f"in {folder_count} subfolder(s), across {sheet_count} worksheet(s).\n\n"
+            f"Saved to:\n{output_path}"
+        )
+        if unmatched_count:
+            message += (
+                f"\n\n{unmatched_count:,} row(s) had IDs with no matching "
+                "LoggingTag variable."
+            )
+        messagebox.showinfo("Export complete", message, parent=window)
+
+    def export_selected():
+        nonlocal exporting
+        if database_path is None:
+            messagebox.showwarning(
+                "Select a database",
+                "Choose the main database before exporting.",
+                parent=window,
+            )
+            return
+
+        selected_indices = variable_list.curselection()
+        if not selected_indices:
+            messagebox.showwarning(
+                "Select variables",
+                "Select at least one variable to export.",
+                parent=window,
+            )
+            return
+
+        selected_tag_ids = {
+            tag_options[index][0]
+            for index in selected_indices
+        }
+        output_path = filedialog.asksaveasfilename(
+            parent=window,
+            title="Save exported tag logging data",
+            initialdir=str(database_path.parent),
+            initialfile=f"{database_path.stem}_ExportTagLogging.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Excel workbook", "*.xlsx")],
+        )
+        if not output_path:
+            return
+
+        exporting = True
+        choose_button.configure(state="disabled")
+        select_all_button.configure(state="disabled")
+        clear_button.configure(state="disabled")
+        export_button.configure(state="disabled", text="Exporting...")
+        variable_list.configure(state="disabled")
+        status_label.configure(text="Exporting selected variables. Please wait...")
+
+        def export_in_background():
+            try:
+                result = export_database(
+                    database_path,
+                    Path(output_path),
+                    selected_tag_ids,
+                )
+            except (OSError, sqlite3.Error, RuntimeError, ValueError) as error:
+                window.after(0, finish_export, None, error, output_path)
+            else:
+                window.after(0, finish_export, result, None, output_path)
+
+        threading.Thread(target=export_in_background, daemon=True).start()
+
+    choose_button = tk.Button(
+        controls,
+        text="Select main database...",
+        command=select_main_database,
+    )
+    choose_button.pack(side="left")
+    select_all_button = tk.Button(
+        controls,
+        text="Select all",
+        command=select_all,
+    )
+    select_all_button.pack(side="left", padx=(8, 0))
+    clear_button = tk.Button(
+        controls,
+        text="Clear selection",
+        command=clear_selection,
+    )
+    clear_button.pack(side="left", padx=(8, 0))
+    export_button = tk.Button(
+        controls,
+        text="Export",
+        command=export_selected,
+    )
+    export_button.pack(side="right")
+
+    def close_window():
+        if exporting:
+            messagebox.showwarning(
+                "Export in progress",
+                "Please wait for the export to finish before closing.",
+                parent=window,
+            )
+            return
+        window.destroy()
+
+    window.protocol("WM_DELETE_WINDOW", close_window)
+    window.mainloop()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            "Export LoggedProcessValue rows from a main tag logging database and "
-            "its referenced archives, with an index and sheets named by pk_fk_Id. "
-            "Sheets split after 1,000,000 data rows."
+            "Launch the variable-selection interface when no database is provided, "
+            "or export LoggedProcessValue rows from a main database and its "
+            "referenced archives. Sheets split after 1,000,000 data rows."
         )
     )
     parser.add_argument(
         "database",
         nargs="?",
         type=Path,
-        help="Path to the main tag logging database (opens a file picker when omitted)",
+        help="Path to the main tag logging database (launches the interface when omitted)",
     )
     parser.add_argument(
         "output",
@@ -492,6 +750,13 @@ def main():
         help="Excel output path (defaults to the database name with .xlsx)",
     )
     args = parser.parse_args()
+
+    if args.database is None and args.output is None:
+        try:
+            run_gui()
+        except RuntimeError as error:
+            parser.exit(1, f"Error: {error}\n")
+        return
 
     database_path = args.database or choose_database()
     if database_path is None:
