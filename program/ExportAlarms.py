@@ -4,6 +4,7 @@ import sqlite3
 import sys
 import threading
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 from openpyxl import Workbook
@@ -204,13 +205,44 @@ def alarm_select_columns(connection, table_name, database_path, selected_columns
     return expressions
 
 
-def export_alarms(main_database, output_path, selected_columns=None):
+def datetime_to_filetime_ticks(value):
+    if value.tzinfo is not None:
+        raise ValueError("Date/time filters must not include a timezone.")
+
+    filetime_epoch = datetime(1601, 1, 1)
+    elapsed = value - filetime_epoch
+    return (
+        (elapsed.days * 86_400 + elapsed.seconds) * FILETIME_TICKS_PER_SECOND
+        + elapsed.microseconds * 10
+    )
+
+
+def export_alarms(
+    main_database,
+    output_path,
+    selected_columns=None,
+    start_datetime=None,
+    end_datetime=None,
+):
     main_database = main_database.resolve()
     child_databases = discover_alarm_databases(main_database)
     if output_path.resolve() == main_database or output_path.resolve() in child_databases:
         raise ValueError("The Excel output path must be different from every database path.")
     if selected_columns is not None and not selected_columns:
         raise ValueError("Select at least one alarm column to export.")
+
+    start_ticks = (
+        datetime_to_filetime_ticks(start_datetime)
+        if start_datetime is not None
+        else None
+    )
+    end_ticks = (
+        datetime_to_filetime_ticks(end_datetime)
+        if end_datetime is not None
+        else None
+    )
+    if start_ticks is not None and end_ticks is not None and start_ticks > end_ticks:
+        raise ValueError("The start date/time must be before or equal to the end date/time.")
 
     workbook = Workbook(write_only=True)
     used_names = set()
@@ -237,9 +269,36 @@ def export_alarms(main_database, output_path, selected_columns=None):
                 connection, table_name, database_path, columns_to_export
             )
             table_identifier = quote_identifier(table_name)
+            where_clauses = []
+            parameters = []
+            if start_ticks is not None or end_ticks is not None:
+                available_columns = {
+                    row[1].casefold(): row[1]
+                    for row in connection.execute(
+                        f"PRAGMA table_info({quote_identifier(table_name)})"
+                    )
+                }
+                raise_time_column = available_columns.get("raisetime")
+                if raise_time_column is None:
+                    raise ValueError(
+                        f"{database_path} has a LoggedAlarm table with no RaiseTime column."
+                    )
+                quoted_raise_time = quote_identifier(raise_time_column)
+                if start_ticks is not None:
+                    where_clauses.append(f"{quoted_raise_time} >= ?")
+                    parameters.append(start_ticks)
+                if end_ticks is not None:
+                    where_clauses.append(f"{quoted_raise_time} <= ?")
+                    parameters.append(end_ticks)
+            where_clause = (
+                f"WHERE {' AND '.join(where_clauses)} " if where_clauses else ""
+            )
             cursor = connection.execute(
                 f"SELECT {', '.join(select_columns)} FROM {table_identifier} "
+                f"{where_clause}"
                 "ORDER BY RaiseTime, TS, ObjectID, ElementID, SubElementID, InstanceID"
+                ,
+                parameters,
             )
 
             if sheet is None:
@@ -383,6 +442,24 @@ def run_gui():
     )
     columns_frame.pack(fill="both", expand=True)
 
+    date_range_frame = tk.LabelFrame(
+        main_frame,
+        text="Optional RaiseTime range (UTC)",
+        padx=10,
+        pady=8,
+    )
+    date_range_frame.pack(fill="x", pady=(0, 10))
+    tk.Label(
+        date_range_frame,
+        text="Format: YYYY-MM-DD HH:MM:SS. Leave either field blank for no limit.",
+    ).grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 6))
+    tk.Label(date_range_frame, text="Start:").grid(row=1, column=0, sticky="w")
+    start_entry = tk.Entry(date_range_frame, width=22)
+    start_entry.grid(row=1, column=1, sticky="w", padx=(4, 16))
+    tk.Label(date_range_frame, text="End:").grid(row=1, column=2, sticky="w")
+    end_entry = tk.Entry(date_range_frame, width=22)
+    end_entry.grid(row=1, column=3, sticky="w", padx=(4, 0))
+
     for index, (output_name, _) in enumerate(ALARM_COLUMNS):
         variable = tk.BooleanVar(value=True)
         column_variables.append(variable)
@@ -422,6 +499,18 @@ def run_gui():
     status_label = tk.Label(main_frame, text="Choose a main database to begin.", anchor="w")
     status_label.pack(fill="x", pady=(10, 0))
 
+    def parse_datetime_entry(entry, label):
+        value = entry.get().strip()
+        if not value:
+            return None
+        try:
+            return datetime.strptime(value, "%Y-%m-%d %H:%M:%S")
+        except ValueError as error:
+            raise ValueError(
+                f"{label} must use YYYY-MM-DD HH:MM:SS (for example, "
+                "2026-03-15 14:30:00)."
+            ) from error
+
     def finish_export(result, error, output_path):
         nonlocal exporting
         exporting = False
@@ -431,6 +520,8 @@ def run_gui():
         export_button.configure(state="normal", text="Export")
         for variable in column_checkbuttons:
             variable.configure(state="normal")
+        start_entry.configure(state="normal")
+        end_entry.configure(state="normal")
 
         if error is not None:
             status_label.configure(text="Export failed.")
@@ -469,6 +560,24 @@ def run_gui():
             )
             return
 
+        try:
+            start_datetime = parse_datetime_entry(start_entry, "Start date/time")
+            end_datetime = parse_datetime_entry(end_entry, "End date/time")
+        except ValueError as error:
+            messagebox.showerror("Invalid date/time", str(error), parent=window)
+            return
+        if (
+            start_datetime is not None
+            and end_datetime is not None
+            and start_datetime > end_datetime
+        ):
+            messagebox.showerror(
+                "Invalid date/time range",
+                "The start date/time must be before or equal to the end date/time.",
+                parent=window,
+            )
+            return
+
         output_path = filedialog.asksaveasfilename(
             parent=window,
             title="Save exported alarm data",
@@ -487,6 +596,8 @@ def run_gui():
         export_button.configure(state="disabled", text="Exporting...")
         for variable in column_checkbuttons:
             variable.configure(state="disabled")
+        start_entry.configure(state="disabled")
+        end_entry.configure(state="disabled")
         status_label.configure(text="Exporting alarm data. Please wait...")
 
         def export_in_background():
@@ -495,6 +606,8 @@ def run_gui():
                     main_database,
                     Path(output_path),
                     selected_columns,
+                    start_datetime,
+                    end_datetime,
                 )
             except (OSError, sqlite3.Error, RuntimeError, ValueError) as error:
                 window.after(0, finish_export, None, error, output_path)

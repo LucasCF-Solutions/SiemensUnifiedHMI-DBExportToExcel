@@ -1,3 +1,4 @@
 openpyxl>=3.1,<4
 PyInstaller>=6.11
 setuptools<81
+tkcalendar>=1.6,<2
