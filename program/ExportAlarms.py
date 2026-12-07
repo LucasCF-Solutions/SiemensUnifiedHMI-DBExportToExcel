@@ -2,6 +2,7 @@ import argparse
 import re
 import sqlite3
 import sys
+import threading
 from contextlib import closing
 from pathlib import Path
 
@@ -169,7 +170,8 @@ def discover_alarm_databases(main_database):
     return sorted(databases, key=lambda path: (str(path.parent).casefold(), path.name.casefold()))
 
 
-def alarm_select_columns(connection, table_name, database_path):
+def alarm_select_columns(connection, table_name, database_path, selected_columns=None):
+    columns_to_export = ALARM_COLUMNS if selected_columns is None else selected_columns
     table_identifier = quote_identifier(table_name)
     available_columns = {
         row[1].casefold(): row[1]
@@ -177,7 +179,7 @@ def alarm_select_columns(connection, table_name, database_path):
     }
     missing_columns = [
         source_name
-        for _, source_name in ALARM_COLUMNS
+        for _, source_name in columns_to_export
         if source_name.casefold() not in available_columns
     ]
     if missing_columns:
@@ -187,7 +189,7 @@ def alarm_select_columns(connection, table_name, database_path):
         )
 
     expressions = []
-    for output_name, source_name in ALARM_COLUMNS:
+    for output_name, source_name in columns_to_export:
         source_column = quote_identifier(available_columns[source_name.casefold()])
         output_column = quote_identifier(output_name)
         if source_name.casefold() in DATETIME_COLUMNS:
@@ -202,11 +204,13 @@ def alarm_select_columns(connection, table_name, database_path):
     return expressions
 
 
-def export_alarms(main_database, output_path):
+def export_alarms(main_database, output_path, selected_columns=None):
     main_database = main_database.resolve()
     child_databases = discover_alarm_databases(main_database)
     if output_path.resolve() == main_database or output_path.resolve() in child_databases:
         raise ValueError("The Excel output path must be different from every database path.")
+    if selected_columns is not None and not selected_columns:
+        raise ValueError("Select at least one alarm column to export.")
 
     workbook = Workbook(write_only=True)
     used_names = set()
@@ -215,7 +219,8 @@ def export_alarms(main_database, output_path):
     rows_in_sheet = 0
     row_count = 0
     database_count = 0
-    output_headers = [output_name for output_name, _ in ALARM_COLUMNS]
+    columns_to_export = ALARM_COLUMNS if selected_columns is None else selected_columns
+    output_headers = [output_name for output_name, _ in columns_to_export]
 
     for database_path in child_databases:
         database_uri = database_path.as_uri() + "?mode=ro"
@@ -229,7 +234,7 @@ def export_alarms(main_database, output_path):
 
             table_name = table_row[0]
             select_columns = alarm_select_columns(
-                connection, table_name, database_path
+                connection, table_name, database_path, columns_to_export
             )
             table_identifier = quote_identifier(table_name)
             cursor = connection.execute(
@@ -300,18 +305,238 @@ def choose_main_database():
     return Path(selected_path) if selected_path else None
 
 
+def run_gui():
+    try:
+        import tkinter as tk
+        from tkinter import filedialog, messagebox
+    except ImportError as error:
+        raise RuntimeError(
+            "The graphical interface requires Tkinter. Run the program with a database path instead."
+        ) from error
+
+    window = tk.Tk()
+    window.title("Alarm Export")
+    window.minsize(580, 450)
+
+    main_database = None
+    exporting = False
+    column_variables = []
+    column_checkbuttons = []
+    initial_directory = Path(__file__).resolve().parent.parent / "Dados" / "ALGDB"
+
+    main_frame = tk.Frame(window, padx=16, pady=16)
+    main_frame.pack(fill="both", expand=True)
+
+    tk.Label(
+        main_frame,
+        text="Export alarm data",
+        font=("Segoe UI", 15, "bold"),
+    ).pack(anchor="w")
+    tk.Label(
+        main_frame,
+        text="Select a main database and choose the alarm columns to include.",
+    ).pack(anchor="w", pady=(4, 12))
+
+    database_label = tk.Label(
+        main_frame,
+        text="No main database selected",
+        anchor="w",
+        justify="left",
+        wraplength=540,
+    )
+    database_label.pack(fill="x", pady=(0, 10))
+
+    controls = tk.Frame(main_frame)
+    controls.pack(fill="x", pady=(0, 12))
+
+    def select_main_database():
+        nonlocal main_database
+        selected_path = filedialog.askopenfilename(
+            parent=window,
+            title="Select the main alarm logging database",
+            initialdir=str(initial_directory) if initial_directory.is_dir() else None,
+            filetypes=[
+                ("Alarm logging main databases", "*AlarmLoggingDatabase.db3"),
+                ("SQLite databases", "*.db *.db3 *.sqlite *.sqlite3"),
+                ("All files", "*.*"),
+            ],
+        )
+        if not selected_path:
+            return
+
+        main_database = Path(selected_path)
+        database_label.configure(text=str(main_database))
+        status_label.configure(text="Choose the columns to export.")
+
+    choose_button = tk.Button(
+        controls,
+        text="Select main database...",
+        command=select_main_database,
+    )
+    choose_button.pack(side="left")
+
+    columns_frame = tk.LabelFrame(
+        main_frame,
+        text="Alarm columns to export",
+        padx=10,
+        pady=8,
+    )
+    columns_frame.pack(fill="both", expand=True)
+
+    for index, (output_name, _) in enumerate(ALARM_COLUMNS):
+        variable = tk.BooleanVar(value=True)
+        column_variables.append(variable)
+        checkbutton = tk.Checkbutton(
+            columns_frame,
+            text=output_name,
+            variable=variable,
+            anchor="w",
+        )
+        checkbutton.grid(row=index % 8, column=index // 8, sticky="w", padx=(0, 24))
+        column_checkbuttons.append(checkbutton)
+
+    selection_buttons = tk.Frame(main_frame)
+    selection_buttons.pack(fill="x", pady=(8, 0))
+
+    def select_all_columns():
+        for variable in column_variables:
+            variable.set(True)
+
+    def clear_columns():
+        for variable in column_variables:
+            variable.set(False)
+
+    select_all_button = tk.Button(
+        selection_buttons,
+        text="Select all",
+        command=select_all_columns,
+    )
+    select_all_button.pack(side="left")
+    clear_button = tk.Button(
+        selection_buttons,
+        text="Clear selection",
+        command=clear_columns,
+    )
+    clear_button.pack(side="left", padx=(8, 0))
+
+    status_label = tk.Label(main_frame, text="Choose a main database to begin.", anchor="w")
+    status_label.pack(fill="x", pady=(10, 0))
+
+    def finish_export(result, error, output_path):
+        nonlocal exporting
+        exporting = False
+        choose_button.configure(state="normal")
+        select_all_button.configure(state="normal")
+        clear_button.configure(state="normal")
+        export_button.configure(state="normal", text="Export")
+        for variable in column_checkbuttons:
+            variable.configure(state="normal")
+
+        if error is not None:
+            status_label.configure(text="Export failed.")
+            messagebox.showerror("Export failed", str(error), parent=window)
+            return
+
+        database_count, row_count, sheet_count = result
+        status_label.configure(text=f"Export complete: {row_count:,} row(s).")
+        messagebox.showinfo(
+            "Export complete",
+            f"Exported {row_count:,} alarm row(s) from {database_count} child "
+            f"database(s) into {sheet_count} worksheet(s).\n\nSaved to:\n{output_path}",
+            parent=window,
+        )
+
+    def export_selected():
+        nonlocal exporting
+        if main_database is None:
+            messagebox.showwarning(
+                "Select a database",
+                "Choose the main database before exporting.",
+                parent=window,
+            )
+            return
+
+        selected_columns = tuple(
+            column
+            for column, variable in zip(ALARM_COLUMNS, column_variables)
+            if variable.get()
+        )
+        if not selected_columns:
+            messagebox.showwarning(
+                "Select columns",
+                "Select at least one alarm column to export.",
+                parent=window,
+            )
+            return
+
+        output_path = filedialog.asksaveasfilename(
+            parent=window,
+            title="Save exported alarm data",
+            initialdir=str(main_database.parent),
+            initialfile=f"{main_database.stem}_ExportAlarms.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[("Excel workbook", "*.xlsx")],
+        )
+        if not output_path:
+            return
+
+        exporting = True
+        choose_button.configure(state="disabled")
+        select_all_button.configure(state="disabled")
+        clear_button.configure(state="disabled")
+        export_button.configure(state="disabled", text="Exporting...")
+        for variable in column_checkbuttons:
+            variable.configure(state="disabled")
+        status_label.configure(text="Exporting alarm data. Please wait...")
+
+        def export_in_background():
+            try:
+                result = export_alarms(
+                    main_database,
+                    Path(output_path),
+                    selected_columns,
+                )
+            except (OSError, sqlite3.Error, RuntimeError, ValueError) as error:
+                window.after(0, finish_export, None, error, output_path)
+            else:
+                window.after(0, finish_export, result, None, output_path)
+
+        threading.Thread(target=export_in_background, daemon=True).start()
+
+    export_button = tk.Button(
+        controls,
+        text="Export",
+        command=export_selected,
+    )
+    export_button.pack(side="right")
+
+    def close_window():
+        if exporting:
+            messagebox.showwarning(
+                "Export in progress",
+                "Please wait for the export to finish before closing.",
+                parent=window,
+            )
+            return
+        window.destroy()
+
+    window.protocol("WM_DELETE_WINDOW", close_window)
+    window.mainloop()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            "Export selected LoggedAlarm fields from all child databases referenced "
-            "by the main database's iseg_table."
+            "Launch the column-selection interface when no database is provided, "
+            "or export LoggedAlarm fields from all child databases referenced by "
+            "the main database's iseg_table."
         )
     )
     parser.add_argument(
         "database",
         nargs="?",
         type=Path,
-        help="Path to the main alarm logging database (opens a file picker if omitted)",
+        help="Path to the main alarm logging database (launches the interface when omitted)",
     )
     parser.add_argument(
         "output",
@@ -320,6 +545,13 @@ def main():
         help="Excel output path (defaults to <database>_ExportAlarms.xlsx)",
     )
     args = parser.parse_args()
+
+    if args.database is None and args.output is None:
+        try:
+            run_gui()
+        except RuntimeError as error:
+            parser.exit(1, f"Error: {error}\n")
+        return
 
     main_database = args.database or choose_main_database()
     if main_database is None:
